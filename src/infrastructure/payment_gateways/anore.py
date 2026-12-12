@@ -8,6 +8,8 @@ from uuid import UUID, uuid4
 import orjson
 from aiogram import Bot
 from fastapi import Request
+from httpx import HTTPStatusError
+from loguru import logger
 from msgspec.json import Encoder
 
 from src.application.dto import PaymentGatewayDto, PaymentResultDto, UserDto
@@ -76,14 +78,31 @@ class AnoreGateway(BasePaymentGateway):
         if self._franchise is not None:
             payload["franchise"] = self._franchise
 
-        response = await self._client.post(
-            "payments",
-            content=self._encoder.encode(payload),
-            headers={"Content-Type": "application/json"},
-        )
-        response.raise_for_status()
-        data = response.json()
+        logger.debug(f"Creating Anore payment payload: {payload}")
+        try:
+            response = await self._client.post(
+                "payments",
+                content=self._encoder.encode(payload),
+                headers={"Content-Type": "application/json"},
+            )
+            response.raise_for_status()
+            data = response.json()
+        except HTTPStatusError as e:
+            logger.error(
+                f"HTTP error creating Anore payment. "
+                f"Status: '{e.response.status_code}', Body: {e.response.text}"
+            )
+            raise
+        except ValueError as e:
+            logger.error(f"Failed to parse Anore response: {e}")
+            raise
+
+        logger.debug(f"Anore create payment response: {data}")
         if not isinstance(data, dict) or data.get("success") is not True:
+            logger.error(
+                f"Anore did not create the invoice. "
+                f"Status: '{response.status_code}', Body: {data}"
+            )
             raise ValueError("Anore did not create the invoice")
 
         payment_id = UUID(data["id"])
@@ -91,19 +110,24 @@ class AnoreGateway(BasePaymentGateway):
         payment_url = direct_url or data["paymentUrl"]
         url = urlsplit(payment_url)
         if url.scheme != "https" or not url.hostname or url.username or url.password:
+            logger.error(f"Anore returned an invalid checkout URL: {payment_url!r}")
             raise ValueError("Anore returned an invalid checkout URL")
         return PaymentResultDto(id=payment_id, url=payment_url)
 
     async def handle_webhook(self, request: Request) -> tuple[UUID, TransactionStatus] | None:
+        logger.debug("Received Anore webhook request")
         body = await request.body()
         signature = request.headers.get("Anore-Signature", "")
         if not re.fullmatch(r"[0-9a-fA-F]{64}", signature) or not hmac.compare_digest(
             hmac.digest(self._secret, body, "sha256").hex(), signature.lower()
         ):
+            logger.warning("Invalid Anore webhook signature")
             raise PermissionError("Invalid Anore webhook signature")
 
         data = orjson.loads(body)
+        logger.debug(f"Anore webhook data: {data}")
         if not isinstance(data, dict):
+            logger.error(f"Invalid Anore webhook payload type: {type(data).__name__}")
             raise ValueError("Invalid Anore webhook payload")
         match data.get("event"), data.get("status"):
             case "payment.succeeded", "paid":
@@ -111,8 +135,13 @@ class AnoreGateway(BasePaymentGateway):
             case "payment.expired", "expired":
                 return UUID(data["id"]), TransactionStatus.CANCELED
             case "payment.succeeded" | "payment.expired", _:
+                logger.warning(
+                    f"Unexpected Anore webhook status '{data.get('status')}' "
+                    f"for event '{data.get('event')}'"
+                )
                 raise ValueError("Unexpected Anore payment status")
             case _:
+                logger.debug(f"Ignoring Anore webhook event '{data.get('event')}'")
                 return None
 
     @staticmethod
